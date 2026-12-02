@@ -17,39 +17,84 @@ function escapeHtml(value) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
 }
 
-async function main() {
-  const browser = await puppeteer.launch(launch);
+function accessBlock(url, title, status) {
+  if (/\/\.well-known\/sgcaptcha(?:\/|$)/i.test(new URL(url).pathname) ||
+      /^Robot Challenge Screen$/i.test(String(title).trim())) return 'SG_CAPTCHA';
+  if ([401, 403, 429, 503].includes(status)) return 'HTTP_ACCESS_BLOCK';
+  return null;
+}
+
+async function assertAccessible(page, response) {
+  const block = accessBlock(page.url(), await page.title(), response?.status());
+  if (block) {
+    const error = new Error(block + ': acceso no disponible; no se ha auditado la página solicitada.');
+    error.code = block;
+    throw error;
+  }
+  if (response && response.status() >= 400) throw new Error('HTTP ' + response.status());
+}
+
+async function openPage(browser) {
+  const page = await browser.newPage();
   try {
-    const page = await browser.newPage();
     await page.setViewport(viewport);
     const response = await page.goto(target, { waitUntil: 'networkidle2', timeout: 60000 });
     await new Promise(resolve => setTimeout(resolve, 1500));
+    return { page, response };
+  } catch (error) {
+    await page.close();
+    throw error;
+  }
+}
+
+async function main() {
+  const browser = await puppeteer.launch(launch);
+  try {
+    const { page, response } = await openPage(browser);
     const metadata = {
       requestedUrl: target,
       finalUrl: page.url(),
       httpStatus: response?.status() ?? null,
       title: await page.title(),
+      accessBlock: accessBlock(page.url(), await page.title(), response?.status()),
       viewport,
       timestamp: new Date().toISOString()
     };
     fs.writeFileSync(path.join(out, 'pagina.json'), JSON.stringify(metadata, null, 2));
     await page.screenshot({ path: path.join(out, 'captura.png'), fullPage: true });
     console.log('URL final:', metadata.finalUrl, '| HTTP:', metadata.httpStatus, '| Título:', metadata.title);
-    if (!response || response.status() >= 400) throw new Error('La página no devolvió una respuesta HTTP correcta');
+    if (metadata.accessBlock || !response || response.status() >= 400) {
+      metadata.auditStatus = 'blocked';
+      metadata.incomplete = true;
+      fs.writeFileSync(path.join(out, 'pagina.json'), JSON.stringify(metadata, null, 2));
+      const message = (metadata.accessBlock || 'HTTP_ERROR') + ': auditoría no válida. Se requiere acceso autorizado a la página.';
+      fs.writeFileSync(path.join(out, 'access-error.txt'), message);
+      fs.writeFileSync(path.join(out, 'informe.html'), '<!doctype html><html lang="es"><meta charset="utf-8"><h1>Auditoría bloqueada</h1><p>' + escapeHtml(message) + '</p><p>URL solicitada: ' + escapeHtml(target) + '</p></html>');
+      throw new Error(message);
+    }
 
     const reports = {};
     for (const [name, runner] of [['axe', 'axe'], ['htmlcs', 'htmlcs']]) {
+      let enginePage;
       try {
-        const result = await pa11y(metadata.finalUrl, {
+        const opened = await openPage(browser);
+        enginePage = opened.page;
+        await assertAccessible(enginePage, opened.response);
+        if (enginePage.url() !== metadata.finalUrl) throw new Error('URL final distinta de la captura inicial');
+        const result = await pa11y(enginePage.url(), {
+          browser,
+          page: enginePage,
+          ignoreUrl: true,
           runners: [runner],
           standard: 'WCAG2AA',
           timeout: 60000,
           wait: 1500,
-          chromeLaunchConfig: launch,
           viewport: { width: viewport.width, height: viewport.height },
           includeWarnings: true,
           includeNotices: true
         });
+        await assertAccessible(enginePage);
+        if (enginePage.url() !== metadata.finalUrl) throw new Error('URL final distinta de la captura inicial');
         reports[name] = result;
         fs.writeFileSync(path.join(out, name + '.json'), JSON.stringify(result, null, 2));
         console.log(name + ':', result.issues.length, 'incidencias');
@@ -57,14 +102,20 @@ async function main() {
         reports[name] = { error: error.message };
         fs.writeFileSync(path.join(out, name + '-error.txt'), error.stack || error.message);
         console.error(name + ' falló:', error.message);
+      } finally {
+        if (enginePage && !enginePage.isClosed()) await enginePage.close();
       }
     }
 
     try {
+      await assertAccessible(page);
+      if (page.url() !== metadata.finalUrl) throw new Error('La página cambió durante la auditoría');
       await page.evaluate(axeSource);
       const expanded = await page.evaluate(async () => window.axe.run(document, {
         runOnly: { type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','best-practice'] }
       }));
+      await assertAccessible(page);
+      if (page.url() !== metadata.finalUrl) throw new Error('La página cambió durante axe-core');
       const issues = [...expanded.violations.map(v=>[v,'error']), ...expanded.incomplete.map(v=>[v,'warning'])].flatMap(([v,type]) => v.nodes.map(n => ({
         type: v.tags.includes('best-practice') && !v.tags.some(t=>/^wcag(?:2|21)[a]+$/.test(t)) ? 'warning' : type,
         code:v.id, message:v.help, selector:n.target.map(t=>Array.isArray(t)?t.join(' > '):t).join(' > '), context:n.html,
@@ -73,7 +124,10 @@ async function main() {
       reports['axe-expanded'] = {issues};
       fs.writeFileSync(path.join(out,'axe-expanded.json'),JSON.stringify(reports['axe-expanded'],null,2));
       fs.writeFileSync(path.join(out,'axe-expanded-raw.json'),JSON.stringify(expanded,null,2));
-      reports.dom = await inspect(page);
+      const dom = await inspect(page);
+      await assertAccessible(page);
+      if (page.url() !== metadata.finalUrl) throw new Error('La página cambió durante la comprobación DOM');
+      reports.dom = dom;
       fs.writeFileSync(path.join(out,'dom.json'),JSON.stringify(reports.dom,null,2));
     } catch(error) {
       reports.supplemental = {error:error.message};
@@ -87,9 +141,12 @@ async function main() {
         '</td><td><code>' + escapeHtml(issue.selector) +
         '</code></td><td><code>' + escapeHtml(issue.context) + '</code></td></tr>'));
     const failures = Object.entries(reports).filter(([, r]) => r.error);
+    metadata.auditStatus = failures.length ? 'incomplete' : 'completed';
+    metadata.incomplete = failures.length > 0;
+    fs.writeFileSync(path.join(out, 'pagina.json'), JSON.stringify(metadata, null, 2));
     const html = '<!doctype html><html lang="es"><meta charset="utf-8">' +
       '<title>Auditoría de accesibilidad</title><style>body{font:16px system-ui;margin:2rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #aaa;padding:.6rem;vertical-align:top;overflow-wrap:anywhere}th{background:#eee}code{white-space:pre-wrap}</style>' +
-      '<h1>Auditoría de accesibilidad</h1><p>URL solicitada: ' + escapeHtml(target) +
+      '<h1>Auditoría de accesibilidad</h1><p>Estado: ' + escapeHtml(metadata.auditStatus) + '</p><p>URL solicitada: ' + escapeHtml(target) +
       '</p><p>URL final: ' + escapeHtml(metadata.finalUrl) +
       '</p><p>Fecha: ' + escapeHtml(metadata.timestamp) +
       '</p><p>axe: ' + escapeHtml(reports.axe.issues?.length ?? 'ERROR') +
@@ -104,4 +161,5 @@ async function main() {
     await browser.close();
   }
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = { accessBlock };
