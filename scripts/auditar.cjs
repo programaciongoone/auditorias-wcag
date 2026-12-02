@@ -144,12 +144,10 @@ async function main() {
       }
     }
     const visual = { url: metadata.finalUrl, generatedAt: new Date().toISOString(), marked: [], notVisible: [] };
-    // Reabrimos la página tras Pa11y y esperamos a que carguen los componentes dinámicos.
+    // Pa11y usa páginas independientes: anotamos el DOM ya auditado, sin recargar.
     // Los elementos ocultos o ausentes quedan documentados, nunca se inventa su posición.
     try {
-      const visualResponse = await page.reload({ waitUntil: 'networkidle2', timeout: 60000 });
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      await assertAccessible(page, visualResponse);
+      await assertAccessible(page);
       if (page.url() !== metadata.finalUrl) throw new Error('URL final distinta en captura anotada');
       const entries = [...unique.values()].sort((a,b)=>Number(/contrast|1_4_3/.test(a.code))-Number(/contrast|1_4_3/.test(b.code))).slice(0, 80);
       for (const item of entries) {
@@ -193,6 +191,7 @@ async function main() {
       }
       await assertAccessible(page);
       if (page.url() !== metadata.finalUrl) throw new Error('URL final distinta en captura anotada');
+      if (entries.length && !visual.marked.length) throw new Error('No se pudo localizar ningún elemento para la captura anotada');
       await page.screenshot({ path: path.join(out, 'captura-errores.png'), fullPage: true, captureBeyondViewport: true });
       visual.image = 'captura-errores.png';
     } catch (e) {
