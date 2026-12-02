@@ -80,6 +80,7 @@ async function main() {
         const opened = await openPage(browser);
         enginePage = opened.page;
         await assertAccessible(enginePage, opened.response);
+        if (enginePage.url() !== metadata.finalUrl) throw new Error('URL final distinta de la captura inicial');
         const result = await pa11y(enginePage.url(), {
           browser,
           page: enginePage,
@@ -88,7 +89,7 @@ async function main() {
           standard: 'WCAG2AA',
           timeout: 60000,
           wait: 1500,
-           viewport: { width: viewport.width, height: viewport.height },
+          viewport: { width: viewport.width, height: viewport.height },
           includeWarnings: true,
           includeNotices: true
         });
@@ -123,7 +124,10 @@ async function main() {
       reports['axe-expanded'] = {issues};
       fs.writeFileSync(path.join(out,'axe-expanded.json'),JSON.stringify(reports['axe-expanded'],null,2));
       fs.writeFileSync(path.join(out,'axe-expanded-raw.json'),JSON.stringify(expanded,null,2));
-      reports.dom = await inspect(page);
+      const dom = await inspect(page);
+      await assertAccessible(page);
+      if (page.url() !== metadata.finalUrl) throw new Error('La página cambió durante la comprobación DOM');
+      reports.dom = dom;
       fs.writeFileSync(path.join(out,'dom.json'),JSON.stringify(reports.dom,null,2));
     } catch(error) {
       reports.supplemental = {error:error.message};
